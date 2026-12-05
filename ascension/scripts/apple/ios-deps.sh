@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the three libraries the iPadOS app links, as static arm64 iOS
 # libraries, into IOS_DEPS_DIR (default $WORK_DIR/deps): MoltenVK (Vulkan on
-# Metal), vkd3d (D3D12 on Vulkan) and SDL2 (pads and audio). Needs Xcode,
+# Metal), vkd3d (D3D12 on Vulkan), SDL2 (pads and audio) and FFmpeg's
+# MPEG-2 and H.264 decoders (the game's movies). Needs Xcode,
 # CMake, Ninja, autotools, and Homebrew's bison and vulkan-headers. Each one
 # is skipped once built; delete its directory to build it again.
 #
@@ -19,6 +20,7 @@ BREW="$(brew --prefix 2>/dev/null || echo /opt/homebrew)"
 MOLTENVK_TAG=v1.4.2
 VKD3D_VERSION=2.2
 SDL2_TAG=release-2.32.10
+FFMPEG_TAG=n9.0.3
 MIN_IOS=18.0
 mkdir -p "$SRC" "$LOGS"
 
@@ -71,4 +73,19 @@ if [[ ! -f "$DEPS/sdl2-ios/lib/libSDL2.a" ]]; then
         >"$LOGS/ios-deps-sdl2.log" 2>&1
 fi
 
-echo "iOS libraries ready in $DEPS: moltenvk-ios, vkd3d-ios, sdl2-ios"
+if [[ ! -f "$DEPS/ffmpeg-ios/lib/libavcodec.a" ]]; then
+    echo "FFmpeg $FFMPEG_TAG decoders (log: $LOGS/ios-deps-ffmpeg.log)"
+    rm -rf "$SRC/ffmpeg"
+    git clone -q --depth 1 --branch "$FFMPEG_TAG" https://github.com/FFmpeg/FFmpeg.git "$SRC/ffmpeg"
+    sdk="$(xcrun -sdk iphoneos --show-sdk-path)"
+    (cd "$SRC/ffmpeg" && ./configure --prefix="$DEPS/ffmpeg-ios" --enable-cross-compile --target-os=darwin \
+        --arch=aarch64 --cc="$(xcrun -sdk iphoneos -f clang)" --sysroot="$sdk" \
+        --extra-cflags="-arch arm64 -miphoneos-version-min=$MIN_IOS" \
+        --extra-ldflags="-arch arm64 -miphoneos-version-min=$MIN_IOS" \
+        --enable-static --disable-shared --disable-programs --disable-doc --disable-everything \
+        --disable-avdevice --disable-avformat --disable-swscale --disable-swresample --disable-avfilter \
+        --disable-network --disable-autodetect --enable-decoder=mpeg2video,h264 \
+        && make -j"${JOBS:-8}" install) >"$LOGS/ios-deps-ffmpeg.log" 2>&1
+fi
+
+echo "iOS libraries ready in $DEPS: moltenvk-ios, vkd3d-ios, sdl2-ios, ffmpeg-ios"
