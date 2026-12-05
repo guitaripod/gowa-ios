@@ -7,7 +7,7 @@
  * place -- later milestones only replace the bodies. */
 #include "spu_context.h"
 #include "spu_iojrn.h"
-#include <setjmp.h>
+#include "spu_jmp.h"
 
 /* Halt landing pads that the CRT's longjmp leaves without unwinding the host
  * frames in between (spu_channels.c, SPU_HALT_UNWIND). */
@@ -470,7 +470,7 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
                       if (s_it && _n++ < 200)
                           fprintf(stderr, "[irq] IRET at depth %u unwinds to taking frame depth %u (srr0=0x%05X)\n",
                                   ctx->host_depth, f->depth, ctx->pc & SPU_LS_MASK); }
-                    longjmp(f->env, 1);
+                    spu_longjmp(f->env, 1);
                 }
                 if (!f && ctx->host_depth > 0) {
                     /* Taken by the top-level driver loop (depth 0), which
@@ -499,7 +499,7 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
                 if (!fix) { t_irq_left = ctx; return 0; }
                 ctx->irq_saved = 0;                        /* SPU_IRQ_REDIRECT_FIX */
                 if (f && ctx->host_depth > f->depth)
-                    longjmp(f->env, 1);                    /* the drain pops it, goes on at pc */
+                    spu_longjmp(f->env, 1);                    /* the drain pops it, goes on at pc */
                 if (f) ctx->irq_frame = f->prev;
                 else if (ctx->host_depth > 0) {
                     extern void spu_restart_dispatch(spu_context*);
@@ -853,7 +853,7 @@ static void spu_drain_loop(spu_context* ctx, uint32_t return_pc, int anyret)
                         f.image_id = ctx->image_id;
                         ctx->irq_frame = &f;
                     }
-                    if (setjmp(f.env) == 0) {
+                    if (spu_setjmp(f.env) == 0) {
                         spu_jmpbuf_noframe(f.env);
                         vf(ctx);
                     } else {
