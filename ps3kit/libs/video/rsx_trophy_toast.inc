@@ -57,6 +57,9 @@ static unsigned ld_toast_grade_rgb(char g)
 /* the trophy's PNG -> BGRA straight alpha, side x side (WIC, Fant scaling). 1 = done. */
 static int ld_toast_icon(const char* path_utf8, int side, u8* out)
 {
+#if defined(PS3_LD_VKD3D)
+    return ld_apple_image_bgra(path_utf8, side, out);
+#else
     static const GUID clsid_factory = { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
     static const GUID iid_factory = { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
     static const GUID fmt_bgra = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f } };
@@ -81,6 +84,7 @@ static int ld_toast_icon(const char* path_utf8, int side, u8* out)
     if (d) d->lpVtbl->Release(d);
     f->lpVtbl->Release(f);
     return ok;
+#endif
 }
 
 /* a small trophy cup centred at (cx, cy), about 2*r tall */

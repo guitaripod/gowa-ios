@@ -24,9 +24,9 @@
 #include "ps3emu/yz_runtime_config.h"
 #include "ps3emu/yz_frontier_trace.h"
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(PS3_LD_VKD3D)
 
-/* Non-Windows: the whole path is a no-op (D3D12 is Windows-only). */
+/* Non-Windows without vkd3d (PS3_LD_VKD3D): the whole path is a no-op. */
 int  rsx_live_draw_enabled(void) { return 0; }
 int  rsx_live_draw_init(void* hwnd, u32 w, u32 h, rsx_live_guest_ptr_fn f, void* u)
 { (void)hwnd; (void)w; (void)h; (void)f; (void)u; return 0; }
@@ -26735,6 +26735,13 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
 
     ld_enable_debug_layer();
     ld_enable_dred();
+#if defined(PS3_LD_VKD3D)
+    {
+        unsigned vendor = 0;
+        if (!ld_apple_device_create(&g.dev, &g_ld_vram_mb, &vendor, s_ld_gpu_name, 128)) return -1;
+        g_ld_gpu_vendor = vendor;
+    }
+#else
     IDXGIFactory4* factory = NULL;
     if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory))) return -1;
     /* LD_GPU_WARP=1 (a test): Microsoft's software rasterizer (WARP) draws --
@@ -26806,7 +26813,8 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
             ad->lpVtbl->Release(ad);
         }
     }
-#if defined(YZ_PERF_PROFILE)
+#endif
+#if defined(YZ_PERF_PROFILE) && !defined(PS3_LD_VKD3D)
     {
         LUID luid = {0};
         g.dev->lpVtbl->GetAdapterLuid(g.dev, &luid);
@@ -26861,6 +26869,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
     {
         const char* e = getenv("PS3_VSYNC");
         g_ld_vsync = !(e && *e == '0');
+#if !defined(PS3_LD_VKD3D)
         /* With vsync too: the loading-screen turbo (LD_TURBO_LOAD) presents
          * without waiting, and without the tearing flag a no-wait present is
          * still held to the compositor (150 instead of 240 frames a second). */
@@ -26876,7 +26885,11 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
             if (!g_ld_vsync)
                 printf("[rsx] present: no vsync%s\n", g_ld_tearing ? ", tearing allowed (variable refresh)" : " (tearing not supported)");
         }
+#endif
     }
+#if defined(PS3_LD_VKD3D)
+    if (!ld_apple_swapchain_create(g.dev, g.queue, &scd, g_ld_vsync, &g.swap)) return -1;
+#else
     IDXGISwapChain1* sc1 = NULL;
     if (!fsr3_fg_make_swapchain(factory, g.dev, g.queue, (HWND)hwnd, &scd, &sc1) &&   /* FSR3_FG: AMD's proxy */
         FAILED(factory->lpVtbl->CreateSwapChainForHwnd(factory, (IUnknown*)g.queue,
@@ -26888,6 +26901,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
     fsr3_scale_init(g.dev, g.queue, width * g_ld_rs, height * g_ld_rs, scd.Width, scd.Height);   /* FSR3_SCALE */
     if (s_fsr3.dll) SetDllDirectoryW(NULL);   /* af-final: AMD's contexts are made; the DLL search path back to normal */
     factory->lpVtbl->Release(factory);
+#endif
 
     /* RTV heap: [0..1] backbuffers, [2..] surface cache */
     D3D12_DESCRIPTOR_HEAP_DESC hd = {0};

@@ -9,7 +9,7 @@
  * reference each), so a texture the cache evicts and decodes again is neither
  * read from its PNG nor uploaded again. LD_TEX_PACK_PRELOAD=0: no decoding ahead.
  */
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PS3_LD_VKD3D)
 
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
@@ -681,4 +681,4 @@ void rsx_texpack_keep(u64 hash, u32 orig_w, u32 orig_h, u32 orig_mips, void* gpu
     }
 }
 
-#endif /* _WIN32 */
+#endif /* _WIN32 || PS3_LD_VKD3D */

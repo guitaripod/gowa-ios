@@ -1127,14 +1127,20 @@ static void pad_poll_backend(void)
       else if (!s_host_state[0].connected) s_host_state[0] = kb;   /* connected=1 even unfocused, as before */
       if (!merge && !kb_on && !s_host_state[0].connected) s_host_state[0].connected = 1; }
 #endif
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PS3_LD_VKD3D)
     { extern volatile long g_pad_menu_block;   /* in-game menu open: the movie skip's presses would move its cursor */
       if (g_pad_menu_block) return; }
 #endif
     pad_movie_skip();
 }
 
-#ifdef _WIN32
+#if !defined(_WIN32) && defined(PS3_LD_VKD3D)
+/** On Apple only the app in front gets the pad, so its window always counts as focused. */
+static int pad_host_window_focused(void) { return 1; }
+/** The menu's chat holds the keyboard pad with this; Apple has no keyboard pad to hold. */
+volatile long g_pad_kb_block;
+#endif
+#if defined(_WIN32) || defined(PS3_LD_VKD3D)
 #include "cellPad_menu.h"   /* in-game settings menu: neutral pad while its panel is open, SELECT hold */
 #endif
 
@@ -1598,7 +1604,7 @@ emit:
             else                        s_data_fresh[port_no] = 0;
         }
     }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PS3_LD_VKD3D)
     if (port_no == 0 && g_pad_menu_enabled) pad_menu_gate(data);   /* in-game menu (cellPad_menu.h) */
 #endif
     {

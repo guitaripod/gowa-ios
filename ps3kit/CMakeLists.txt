@@ -189,6 +189,40 @@ if(APPLE)
     message(STATUS "  Metal:        RSX backend enabled (rsx_metal_backend.m)")
 endif()
 
+# The live draw engine (libs/video/rsx_live_draw.c, D3D12) on Apple: vkd3d
+# turns its D3D12 into Vulkan and MoltenVK the Vulkan into Metal. Only the
+# engine's translation units see libs/video/apple/vkd3d_compat, whose
+# <windows.h>, <d3d12.h> and <dxgi*.h> stand in for the Windows SDK's.
+option(PS3RECOMP_LD_VKD3D "Apple: build the live draw engine on vkd3d + MoltenVK" OFF)
+if(PS3RECOMP_LD_VKD3D)
+    if(NOT APPLE)
+        message(FATAL_ERROR "PS3RECOMP_LD_VKD3D is for Apple builds; Windows builds the engine on D3D12 itself")
+    endif()
+    set(PS3RECOMP_VKD3D_DIR "" CACHE PATH "vkd3d install prefix (include/vkd3d, lib/libvkd3d*.a)")
+    set(PS3RECOMP_MOLTENVK_LIBRARY "" CACHE FILEPATH "MoltenVK library (libMoltenVK.a or .dylib)")
+    set(PS3RECOMP_VULKAN_HEADERS_DIR "" CACHE PATH "Directory holding vulkan/vulkan.h")
+    foreach(_v PS3RECOMP_VKD3D_DIR PS3RECOMP_MOLTENVK_LIBRARY PS3RECOMP_VULKAN_HEADERS_DIR)
+        if(NOT EXISTS "${${_v}}")
+            message(FATAL_ERROR "PS3RECOMP_LD_VKD3D needs ${_v}")
+        endif()
+    endforeach()
+    set(_ld_dir "${CMAKE_CURRENT_SOURCE_DIR}/libs/video")
+    set(_ld_sources "${_ld_dir}/rsx_live_draw.c" "${_ld_dir}/rsx_texpack.c"
+                    "${_ld_dir}/apple/ld_apple_device.c" "${_ld_dir}/apple/ld_apple_gdi.c")
+    target_sources(ps3recomp_runtime PRIVATE "${_ld_dir}/apple/ld_apple_device.c" "${_ld_dir}/apple/ld_apple_gdi.c")
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3_LD_VKD3D)
+    set_source_files_properties(${_ld_sources} PROPERTIES
+        INCLUDE_DIRECTORIES "${_ld_dir}/apple/vkd3d_compat;${_ld_dir}/apple;${PS3RECOMP_VKD3D_DIR}/include/vkd3d;${PS3RECOMP_VULKAN_HEADERS_DIR}")
+    target_link_libraries(ps3recomp_runtime PUBLIC
+        "${PS3RECOMP_VKD3D_DIR}/lib/libvkd3d-utils.a"
+        "${PS3RECOMP_VKD3D_DIR}/lib/libvkd3d.a"
+        "${PS3RECOMP_VKD3D_DIR}/lib/libvkd3d-shader.a"
+        "${PS3RECOMP_MOLTENVK_LIBRARY}"
+        "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO" "-framework IOSurface"
+        "-framework IOKit" "-framework CoreFoundation" "-lc++")
+    message(STATUS "  Live draw:    D3D12 engine on vkd3d (${PS3RECOMP_VKD3D_DIR}) + MoltenVK")
+endif()
+
 if(PS3RECOMP_RSX_VULKAN)
     target_include_directories(ps3recomp_runtime PRIVATE "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
     # PUBLIC: ps3recomp_host selects its backend on this definition.
