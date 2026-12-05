@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "ld_apple_device.h"
 #include "ld_ios_host.h"
@@ -23,7 +24,8 @@ static char s_documents[1024];
 static char s_elf[1024];
 static char* s_argv[3];
 
-/** Library/Logs/gowa.log for this launch, the previous launch's kept beside it as gowa.prev.log. */
+/** Library/Logs/gowa.log for this launch, the previous launch's kept beside it as gowa.prev.log. stdout shares
+ *  stderr's open file, so neither overwrites the other's lines. */
 static void ios_open_log(void)
 {
     NSString* dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs"];
@@ -31,8 +33,10 @@ static void ios_open_log(void)
     const char* cur = [[dir stringByAppendingPathComponent:@"gowa.log"] fileSystemRepresentation];
     const char* prev = [[dir stringByAppendingPathComponent:@"gowa.prev.log"] fileSystemRepresentation];
     rename(cur, prev);
-    if (freopen(cur, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
-    if (freopen(cur, "a", stdout)) setvbuf(stdout, NULL, _IOLBF, 0);
+    if (!freopen(cur, "w", stderr)) return;
+    setvbuf(stderr, NULL, _IOLBF, 0);
+    dup2(fileno(stderr), fileno(stdout));
+    setvbuf(stdout, NULL, _IOLBF, 0);
 }
 
 /** What an iPad needs whatever the desktop defaults say: the native resolution, not the desktop's 2x. */
@@ -207,6 +211,13 @@ static void ios_start_harness(void)
 
 @end
 
+/** SDL lists the iPad's accelerometer as joystick 0 unless told not to, and cellPad gives host joystick n port n:
+ *  the first real controller then lands on port 1, which the game never reads. */
+static void ios_pads_only(void)
+{
+    SDL_SetHint(SDL_HINT_ACCELEROMETER_AS_JOYSTICK, "0");
+}
+
 int main(int argc, char** argv)
 {
     @autoreleasepool {
@@ -220,6 +231,7 @@ int main(int argc, char** argv)
         SDL_SetMainReady();
         SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        ios_pads_only();
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([GowaAppDelegate class]));
     }
 }
