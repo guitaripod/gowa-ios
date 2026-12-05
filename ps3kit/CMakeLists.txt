@@ -67,7 +67,9 @@ endif()
 
 # The Metal backend is Objective-C and Apple-only, so it is added explicitly
 # rather than globbed. It needs no platform #ifdef of its own as a result.
-if(APPLE)
+# iOS has no AppKit, so it goes without it: the live draw engine is the
+# renderer there (PS3RECOMP_LD_VKD3D).
+if(APPLE AND NOT IOS)
     enable_language(OBJC)
     list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_metal_backend.m")
 endif()
@@ -157,11 +159,14 @@ else()
     if(SDL2_FOUND)
         if(TARGET SDL2::SDL2)
             target_link_libraries(ps3recomp_runtime PRIVATE SDL2::SDL2)
+        elseif(TARGET SDL2::SDL2-static)
+            target_link_libraries(ps3recomp_runtime PRIVATE SDL2::SDL2-static)
         else()
             target_include_directories(ps3recomp_runtime PRIVATE ${SDL2_INCLUDE_DIRS})
             target_link_libraries(ps3recomp_runtime PRIVATE ${SDL2_LIBRARIES})
         endif()
         message(STATUS "  SDL2:         found (input + audio backends enabled)")
+
     else()
         message(FATAL_ERROR
             "SDL2 not found. It provides the cellPad and cellAudio backends on "
@@ -176,7 +181,23 @@ else()
     target_link_libraries(ps3recomp_runtime PRIVATE Threads::Threads)
 endif()
 
-if(APPLE)
+if(IOS)
+    # The app (libs/video/apple/ld_ios_host.m) owns main(): a scene-based
+    # UIKit app (the iOS 27 SDK requires the scene life cycle) that opens the
+    # log, the game's folder and a Metal view, then runs the boot harness.
+    if(NOT PS3RECOMP_LD_VKD3D)
+        message(FATAL_ERROR "iOS builds draw through the live draw engine: PS3RECOMP_LD_VKD3D=ON")
+    endif()
+    enable_language(OBJC)
+    target_sources(ps3recomp_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/apple/ld_ios_host.m")
+    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/libs/video/apple/ld_ios_host.m"
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_include_directories(ps3recomp_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/apple")
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3_IOS)
+    target_link_libraries(ps3recomp_runtime PUBLIC
+        "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework UIKit")
+    message(STATUS "  iOS:          UIKit app host (ld_ios_host.m), no Metal backend")
+elseif(APPLE)
     target_link_libraries(ps3recomp_runtime PUBLIC
         "-framework Metal"
         "-framework QuartzCore"
@@ -219,7 +240,10 @@ if(PS3RECOMP_LD_VKD3D)
         "${PS3RECOMP_VKD3D_DIR}/lib/libvkd3d-shader.a"
         "${PS3RECOMP_MOLTENVK_LIBRARY}"
         "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO" "-framework IOSurface"
-        "-framework IOKit" "-framework CoreFoundation" "-lc++")
+        "-framework CoreFoundation" "-lc++")
+    if(NOT IOS)
+        target_link_libraries(ps3recomp_runtime PUBLIC "-framework IOKit")
+    endif()
     message(STATUS "  Live draw:    D3D12 engine on vkd3d (${PS3RECOMP_VKD3D_DIR}) + MoltenVK")
 endif()
 

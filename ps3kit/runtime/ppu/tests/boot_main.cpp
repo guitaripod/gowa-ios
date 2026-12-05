@@ -303,7 +303,7 @@ extern "C" int  rsx_d3d12_backend_pump_messages(void);
 #  define rsx_backend_init    rsx_d3d12_backend_init
 #  define rsx_backend_present rsx_d3d12_backend_present
 #  define rsx_backend_pump    rsx_d3d12_backend_pump_messages
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !defined(PS3_IOS)
 extern "C" int  rsx_metal_backend_init(uint32_t w, uint32_t h, const char* title);
 extern "C" void rsx_metal_backend_present(void);
 extern "C" int  rsx_metal_backend_pump_messages(void);
@@ -1351,6 +1351,13 @@ static void precompile_before_boot(void)
     rsx_live_draw_save_pipeline_library();   /* what was built survives a crash in play */
 #endif
 }
+
+#if defined(PS3_IOS)
+#include "ld_ios_host.h"
+/** The iOS app (libs/video/apple/ld_ios_host.m) owns main(): it starts UIKit and runs this on a thread of its own once
+ *  its window scene is up. */
+#define main ps3_harness_main
+#endif
 
 int main(int argc, char** argv)
 {
