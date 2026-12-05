@@ -7,7 +7,7 @@
 #   scripts/apple/prepare.sh --force    # redo the steps that are already done
 #
 # Input: $WORK_DIR/pristine/EBOOT.ELF, the decrypted disc EBOOT of BCES01741
-# 1.00 (a US BCUS98232 1.00 one is converted with scripts/apple/us-to-eu.sh).
+# 1.00 (convert a US BCUS98232 1.00 one first with us_eboot.to_eu: README.md).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
