@@ -39,7 +39,7 @@ app_id="$(plutil -extract application-identifier raw "$TMP/entitlements.plist")"
 [[ "$app_id" == *".$bundle_id" ]] || { echo "the profile is for $app_id, the app is $bundle_id"; exit 1; }
 plutil -remove keychain-access-groups "$TMP/entitlements.plist" 2>/dev/null || true
 for k in com.apple.developer.kernel.extended-virtual-addressing com.apple.developer.kernel.increased-memory-limit; do
-    plutil -extract "$k" raw "$TMP/entitlements.plist" >/dev/null 2>&1 \
+    /usr/libexec/PlistBuddy -c "Print :$k" "$TMP/entitlements.plist" >/dev/null 2>&1 \
         && echo "entitlement: $k" || echo "the profile lacks $k (enable it on the App ID, then mint the profile again)"
 done
 
