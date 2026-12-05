@@ -54,7 +54,7 @@
  * while all that is wanted here is the ucontext_t a signal handler is given. */
 #  include <sys/ucontext.h>
 #  include <mach/mach.h>
-#  include <mach/mach_vm.h>
+#  include <mach/vm_map.h>
 #  include <mach/thread_act.h>
 #  include <pthread/qos.h>
 #else
@@ -1570,15 +1570,16 @@ static int os_region(uintptr_t addr, uintptr_t* base, size_t* size, int* prot,
 {
     *base = 0; *size = 0; *prot = 0; *next = 0;
 #if defined(__APPLE__)
-    /* mach_vm_region searches UPWARDS from the address it is given and reports
+    /* vm_region_64 searches UPWARDS from the address it is given and reports
      * where it landed, so one call answers both questions: a base above the
-     * address means nothing is mapped at it, and that base is the gap's end. */
-    mach_vm_address_t a = (mach_vm_address_t)addr;
-    mach_vm_size_t    sz = 0;
+     * address means nothing is mapped at it, and that base is the gap's end.
+     * It is mach_vm_region on a 64-bit task, and iOS has only this one. */
+    vm_address_t a = (vm_address_t)addr;
+    vm_size_t    sz = 0;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t name = MACH_PORT_NULL;
-    kern_return_t kr = mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+    kern_return_t kr = vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
                                       (vm_region_info_t)&info, &cnt, &name);
     if (name != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), name);
     if (kr != KERN_SUCCESS) return 0;             /* nothing at or above it */
