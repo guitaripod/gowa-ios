@@ -1146,6 +1146,19 @@ BOOL DuplicateHandle(HANDLE src_process, HANDLE src, HANDLE dst_process,
     return TRUE;
 }
 
+BOOL GetProcessTimes(HANDLE process, FILETIME* creation, FILETIME* exit,
+                     FILETIME* kernel, FILETIME* user)
+{
+    (void)process;
+    struct rusage ru;
+    ft_store(creation, 0);
+    ft_store(exit, 0);
+    if (getrusage(RUSAGE_SELF, &ru) != 0) { ft_store(kernel, 0); ft_store(user, 0); return FALSE; }
+    ft_store(kernel, (unsigned long long)ru.ru_stime.tv_sec * 10000000ull + (unsigned long long)ru.ru_stime.tv_usec * 10ull);
+    ft_store(user, (unsigned long long)ru.ru_utime.tv_sec * 10000000ull + (unsigned long long)ru.ru_utime.tv_usec * 10ull);
+    return TRUE;
+}
+
 BOOL GetThreadTimes(HANDLE h, FILETIME* creation, FILETIME* exit,
                     FILETIME* kernel, FILETIME* user)
 {

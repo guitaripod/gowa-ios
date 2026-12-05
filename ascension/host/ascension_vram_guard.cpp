@@ -28,6 +28,9 @@
 #include <string.h>
 #include <atomic>
 #include "ppu_recomp.h"   /* the generated header: ppu_context and the guest loads */
+#if !(defined(__clang__) && defined(_MSC_VER)) || defined(PPU_TLS_GUARDS)
+extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+#endif
 
 extern "C" void ppu_dump_guest_stack(ppu_context* ctx, const char* tag);
 extern "C" {

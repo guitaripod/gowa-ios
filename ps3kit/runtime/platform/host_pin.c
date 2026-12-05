@@ -2118,6 +2118,10 @@ int host_cpu_hybrid(void) { return s_hy_on; }
 
 #else  /* !_WIN32: the POSIX hosts keep their scheduler's placement */
 #include "host_pin.h"
+#include "win32_compat.h"
+/* No thread is recorded as the PPU main thread here, so callers that act only
+ * on it (cellGcmSys's blit timing) never match. */
+DWORD host_ppu_main_thread_id(void) { return 0; }
 void host_qos_init(void) {}
 void host_pin_thread(enum host_role role, int index) { (void)role; (void)index; }
 int  host_pin_self_exclusive(void) { return 0; }

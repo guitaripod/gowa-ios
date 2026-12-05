@@ -11,9 +11,13 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#endif
 #include <xmmintrin.h>
 #include <intrin.h>
+#else
+#include "win32_compat.h"
+#include "msvc_compat.h"
+#endif
+#include "spu_fnrec_host.h"
 
 typedef void (*spu_fn)(spu_context*);
 extern spu_fn spu_lookup(uint32_t addr, int image_id);
@@ -316,7 +320,7 @@ noblob:
     j->nio++;
     if (j == t_trace_jrn)
         jrn_trace(j, "+%llu io#%u %s cmd=0x%X lsa=0x%05X ea=0x%08llX size=0x%X tag=%u res=0x%X lr=0x%05X%s\n",
-                  __rdtsc() - j->tsc0, e->seq, io_kind_name(kind), cmd, lsa, (unsigned long long)ea, size, tag,
+                  fnr_tsc() - j->tsc0, e->seq, io_kind_name(kind), cmd, lsa, (unsigned long long)ea, size, tag,
                   result, e->lr, (flags & IO_F_XFER) || kind > IO_PUT ? "" : " (rejected)");
 }
 
@@ -397,7 +401,7 @@ static void trace_step(spu_context* ctx, void (*fn)(spu_context*))
 {
     fnr_jrn* j = t_trace_jrn;
     (void)fn;
-    if (j) jrn_trace(j, "+%llu . %05X img=%d d=%u\n", __rdtsc() - j->tsc0, ctx->pc & SPU_LS_MASK, ctx->image_id, ctx->host_depth);
+    if (j) jrn_trace(j, "+%llu . %05X img=%d d=%u\n", fnr_tsc() - j->tsc0, ctx->pc & SPU_LS_MASK, ctx->image_id, ctx->host_depth);
 }
 
 /* The kernel's selectWorkload answer: LS 0x100-0x17F (tempArea) and r3. */
@@ -774,7 +778,7 @@ static void fnr_record(spu_fn_desc* d, spu_context* ctx)
         fnr_jrn* j = (fnr_jrn*)calloc(1, sizeof *j);
         if (!in || !j || t_njrn >= 4) { free(in); free(j); fn_lifted(d, ctx); return; }
         memcpy(in, ctx, sizeof *ctx);
-        const uint32_t mx = _mm_getcsr();
+        const uint32_t mx = fnr_getcsr();
         const uint32_t tagc = g_spu_iojrn_rt->tag_completed_get(ctx);
         const int trace = s_trace_max > 0 && fnw_is_job(d) && !t_trace_jrn &&
                           InterlockedIncrement(&s_traced) <= s_trace_max;
@@ -783,7 +787,7 @@ static void fnr_record(spu_fn_desc* d, spu_context* ctx)
         t_jrn[t_njrn++] = j;
         t_spu_dec_hook = fnr_dec_hook;
         t_spu_iojrn = &s_rec_ops;
-        j->tsc0 = __rdtsc();
+        j->tsc0 = fnr_tsc();
         if (trace) {
             t_trace_jrn = j;
             jrn_trace(j, "+0 > %d:%X r3=%08X r4=%08X r0=%08X sp=%05X depth=%u int=%u evmask=0x%X\n", d->image, d->addr,
@@ -791,7 +795,7 @@ static void fnr_record(spu_fn_desc* d, spu_context* ctx)
                       ctx->host_depth, ctx->int_enable, ctx->event_mask);
         }
         fn_lifted(d, ctx);
-        const unsigned long long tsc = __rdtsc() - j->tsc0;
+        const unsigned long long tsc = fnr_tsc() - j->tsc0;
         jrn_add(j, ctx, IO_EVLR, ctx->resv_valid ? IO_F_RESV : 0, 0, 0, ctx->resv_ea, 0, 0,
                 ctx->event_status & 0x400u, NULL, 0);
         if (trace) {
@@ -863,9 +867,9 @@ static __attribute__((noinline)) int fnw_slow(spu_fn_desc* d, spu_context* ctx, 
         if (!s_variants || t_job.active) return 0;
         memset(&t_job.k, 0, sizeof t_job.k);
         t_job.active = 1;
-        const unsigned long long t0 = __rdtsc();
+        const unsigned long long t0 = fnr_tsc();
         fn_exec(d, ctx, m);
-        const unsigned long long t = __rdtsc() - t0;
+        const unsigned long long t = fnr_tsc() - t0;
         t_job.active = 0;
         edge_insert(&t_job.k, t);
         return 1;
@@ -874,11 +878,11 @@ static __attribute__((noinline)) int fnw_slow(spu_fn_desc* d, spu_context* ctx, 
     fnr_jrn* tj = t_trace_jrn;
     if (!tj) return 0;
     tj->depth++;
-    jrn_trace(tj, "+%llu %*s> %d:%X r3=%08X r4=%08X lr=%05X sp=%05X\n", __rdtsc() - tj->tsc0, tj->depth, "",
+    jrn_trace(tj, "+%llu %*s> %d:%X r3=%08X r4=%08X lr=%05X sp=%05X\n", fnr_tsc() - tj->tsc0, tj->depth, "",
               d->image, d->addr, ctx->gpr[3]._u32[0], ctx->gpr[4]._u32[0], ctx->gpr[0]._u32[0] & SPU_LS_MASK,
               ctx->gpr[1]._u32[0] & SPU_LS_MASK);
     fn_exec(d, ctx, m);
-    jrn_trace(tj, "+%llu %*s< %d:%X pc=%05X%s\n", __rdtsc() - tj->tsc0, tj->depth, "", d->image, d->addr,
+    jrn_trace(tj, "+%llu %*s< %d:%X pc=%05X%s\n", fnr_tsc() - tj->tsc0, tj->depth, "", d->image, d->addr,
               ctx->pc & SPU_LS_MASK, g_spu_trampoline_fn ? " (transfer pending)" : "");
     tj->depth--;
     return 1;
@@ -1058,6 +1062,10 @@ static int fnr_compare_state(const spu_context* a, const spu_context* b, int tra
     return 0;
 }
 
+/* Replaying recorded runs (SPU_FN_REPLAY) is a Windows tool: it serves guest
+ * memory through a vectored exception handler and times runs on threads it
+ * may have to terminate. Other hosts only record. */
+#ifdef _WIN32
 static double fnr_qpc_us(void)
 {
 #ifdef _WIN32
@@ -1103,7 +1111,7 @@ static const fnr2_io* rep_next(int kind, uint32_t cmd)
     const fnr2_io* e = &r->io[r->i];
     if (t_trace_jrn)
         jrn_trace(t_trace_jrn, "+%llu io#%u %s cmd=0x%X lr=0x%05X (recorded %s cmd=0x%X lr=0x%05X)\n",
-                  __rdtsc() - t_trace_jrn->tsc0, r->i, io_kind_name(kind), cmd,
+                  fnr_tsc() - t_trace_jrn->tsc0, r->i, io_kind_name(kind), cmd,
                   t_rep_ctx ? t_rep_ctx->gpr[0]._u32[0] & SPU_LS_MASK : 0, io_kind_name(e->kind), e->cmd, e->lr);
     if (e->kind != kind || e->cmd != cmd)
         rep_fail("io#%u: %s cmd=0x%X where the recording has %s cmd=0x%X (lsa 0x%05X ea 0x%08llX)", r->i,
@@ -1277,7 +1285,7 @@ static int fnr_run_one(fnr_job* j, spu_context* c)
     }
     int crashed = 0;
     DWORD code = 0;
-    if (j->tr) { t_trace_jrn = j->tr; t_rep_ctx = c; j->tr->tsc0 = __rdtsc(); s_watch = 1; }
+    if (j->tr) { t_trace_jrn = j->tr; t_rep_ctx = c; j->tr->tsc0 = fnr_tsc(); s_watch = 1; }
     __try { j->fn(c); }
     __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) { crashed = code != FNR_REP_ABORT; }
     /* IO_EVLR: what other processors did to the LR bit and the reservation
@@ -1329,7 +1337,7 @@ static DWORD WINAPI fnr_prof_thread(LPVOID p)
 static DWORD WINAPI fnr_run_thread(LPVOID p)
 {
     fnr_job* j = (fnr_job*)p;
-    _mm_setcsr(j->rep ? j->mxcsr : (_mm_getcsr() | 0xE040u));
+    fnr_setcsr(j->rep ? j->mxcsr : (fnr_getcsr() | 0xE040u));
     t_feed = j->dec; t_feed_n = j->ndec; t_feed_i = 0;
     t_spu_dec_hook = fnr_dec_hook;
     t_force = j->mode; t_last_desc = NULL;
@@ -1349,9 +1357,9 @@ static DWORD WINAPI fnr_run_thread(LPVOID p)
             fnr_fixup(j->warm, j->src_addr);
             j->warm->ls = j->warm->ls_store;
             t_feed_i = 0; g_spu_trampoline_fn = NULL;
-            const unsigned long long w0 = __rdtsc();
+            const unsigned long long w0 = fnr_tsc();
             if (fnr_run_one(j, j->warm)) { j->crashed = 1; break; }
-            const double w = (double)(__rdtsc() - w0) / 1000.0;   /* thousands of TSC ticks */
+            const double w = (double)(fnr_tsc() - w0) / 1000.0;   /* thousands of TSC ticks */
             if (w < best) best = w;
         }
         if (j->rep) *j->rep = keep;
@@ -1654,6 +1662,16 @@ int spu_fnrec_replay_main(void)
     _aligned_free(in); _aligned_free(out); _aligned_free(run); if (warmctx) _aligned_free(warmctx);
     return bad ? 1 : 0;
 }
+
+#else
+int spu_fnrec_replay_main(void)
+{
+    const char* dir = getenv("SPU_FN_REPLAY");
+    if (!dir || !*dir) return -1;
+    fprintf(stderr, "[fnrec] SPU_FN_REPLAY needs the Windows build\n");
+    return 1;
+}
+#endif
 
 /* ---- for the whole-job native (host/spu/natives/edgejob) ------------------- */
 

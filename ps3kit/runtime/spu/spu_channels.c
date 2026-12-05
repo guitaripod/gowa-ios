@@ -782,7 +782,7 @@ static int spu_list_refetch(spu_context* ctx, uint32_t list0, uint32_t n0, uint3
             if (good && memcmp(got, old, r1 - r0) != 0) break;
             waited = ps3_qpc_us() - t0;
             if (waited >= s_us) { no = good ? "main memory holds the same bytes" : "main memory is bad too"; break; }
-            __builtin_ia32_pause();
+            YieldProcessor();
         }
     }
     if (!no) {
@@ -1422,6 +1422,7 @@ static inline int spu_ll_inline(void)
     if (__builtin_expect(s_ll_inline < 0, 0)) { const char* e = getenv("SPU_LL_INLINE"); s_ll_inline = !(e && e[0] == '0'); }
     return s_ll_inline;
 }
+#if defined(__SSE2__) || defined(_M_X64)
 static inline void spu_ll_copy128(void* d, const void* s)
 {
     const __m128i* q = (const __m128i*)s; __m128i* o = (__m128i*)d;
@@ -1446,6 +1447,27 @@ static inline int spu_ll_eq128(const void* a, const void* b)
     for (int k = 1; k < 8; k++) x = _mm_or_si128(x, _mm_xor_si128(_mm_loadu_si128(p + k), _mm_loadu_si128(q + k)));
     return _mm_movemask_epi8(_mm_cmpeq_epi8(x, _mm_setzero_si128())) == 0xFFFF;
 }
+
+#else
+static inline void spu_ll_copy128(void* d, const void* s)
+{
+    uint8_t v[128];
+    memcpy(v, s, 128);
+    memcpy(d, v, 128);
+}
+/* GETLLAR's pair: the line into local store, and the snapshot from what landed there. */
+static inline void spu_ll_copy128x2(void* d1, void* d2, const void* s)
+{
+    uint8_t v[128];
+    memcpy(v, s, 128);
+    memcpy(d1, v, 128);
+    memcpy(d2, v, 128);
+}
+static inline int spu_ll_eq128(const void* a, const void* b)
+{
+    return memcmp(a, b, 128) == 0;
+}
+#endif
 
 /* Returns 1 if `cmd` is an atomic line op and was handled here, else 0. */
 static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
@@ -2343,7 +2365,12 @@ static __attribute__((noinline)) void spu_dec_hist_note(const spu_context* ctx, 
     if (!t0) { s_t0 = now; return; }
     if (now - t0 < 5000000ull || !__atomic_compare_exchange_n(&s_t0, &t0, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         return;
+#ifdef _WIN32
     extern char __ImageBase;
+    const uintptr_t image_base = (uintptr_t)&__ImageBase;
+#else
+    const uintptr_t image_base = 0;
+#endif
     static long long snap[DH];
     long long tot = 0;
     for (int k = 0; k < DH; k++) { snap[k] = __atomic_exchange_n(&s_n[k], 0, __ATOMIC_RELAXED); tot += snap[k]; }
@@ -2353,7 +2380,7 @@ static __attribute__((noinline)) void spu_dec_hist_note(const spu_context* ctx, 
         for (int k = 0; k < DH; k++) if (snap[k] > 0 && (best < 0 || snap[k] > snap[best])) best = k;
         if (best < 0) break;
         fprintf(stderr, "[dec-hist] %10lld  img=%d rva=0x%llX\n", snap[best], s_img[best],
-                (unsigned long long)((uintptr_t)s_ra[best] - (uintptr_t)&__ImageBase));
+                (unsigned long long)((uintptr_t)s_ra[best] - image_base));
         snap[best] = 0;
     }
 }
@@ -4133,8 +4160,17 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
  * which entries a lift would pay for, and the bytes to find them by. */
 #if defined(_MSC_VER)
 #include <intrin.h>
-#else
+#define spu_smc_prof_ticks() __rdtsc()
+#elif defined(__x86_64__) || defined(__i386__)
 #include <x86intrin.h>
+#define spu_smc_prof_ticks() __rdtsc()
+#else
+static inline unsigned long long spu_smc_prof_ticks(void)
+{
+    unsigned long long t;
+    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(t));
+    return t;
+}
 #endif
 #define SPU_SMC_PROF_SLOTS 8192u
 static struct { int used, img, ovl; uint32_t pc; unsigned long long calls, ticks, all_ticks; uint8_t code[32]; }
@@ -4144,7 +4180,7 @@ static void spu_smc_prof_note(int img, int ovl, uint32_t pc, const uint8_t code[
 {
     static int s_top = -1; static unsigned long long s_t0, s_total;
     if (s_top < 0) { const char* t = getenv("SPU_SMC_PROF_TOP"); s_top = t && atoi(t) > 0 ? atoi(t) : 40; }
-    while (_InterlockedExchange(&s_smc_prof_lock, 1)) _mm_pause();
+    while (_InterlockedExchange(&s_smc_prof_lock, 1)) YieldProcessor();
     unsigned slot = ((pc >> 2) * 2654435761u ^ (unsigned)ovl * 40503u ^ (unsigned)img) & (SPU_SMC_PROF_SLOTS - 1u);
     for (unsigned probe = 0; probe < SPU_SMC_PROF_SLOTS; probe++, slot = (slot + 1) & (SPU_SMC_PROF_SLOTS - 1u)) {
         if (!s_smc_prof[slot].used) {
@@ -5322,9 +5358,9 @@ static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx)
           const int img = ctx->image_id, ovl = ctx->resident_ovl;
           uint8_t code[32];
           for (uint32_t k = 0; k < 32; k++) code[k] = ctx->ls[(start + k) & SPU_LS_MASK];
-          const unsigned long long c0 = __rdtsc();
+          const unsigned long long c0 = spu_smc_prof_ticks();
           const int ok = spu_smc_microstep(ctx);
-          spu_smc_prof_note(img, ovl, start, code, __rdtsc() - c0);
+          spu_smc_prof_note(img, ovl, start, code, spu_smc_prof_ticks() - c0);
           if (ok) return;
       } else if (spu_smc_microstep(ctx))
           return; }

@@ -787,6 +787,16 @@ HANDLE CreateWaitableTimerW(void* sa, BOOL manual_reset, LPCWSTR name);
 BOOL   SetWaitableTimer(HANDLE h, const LARGE_INTEGER* due, LONG period_ms,
                         void* completion, void* arg, BOOL resume);
 BOOL   CancelWaitableTimer(HANDLE h);
+/* The Ex form, as the high-resolution timer callers spell it. Every POSIX
+ * timer is high resolution; only the manual-reset flag changes behaviour. */
+#define CREATE_WAITABLE_TIMER_MANUAL_RESET    0x00000001u
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+#define TIMER_ALL_ACCESS                      0x001F0003u
+static inline HANDLE CreateWaitableTimerExW(void* sa, LPCWSTR name, DWORD flags, DWORD access)
+{
+    (void)access;
+    return CreateWaitableTimerW(sa, (flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0, name);
+}
 
 HANDLE CreateThread(void* sa, SIZE_T stack, PS3_THREAD_FN fn, LPVOID arg,
                     DWORD flags, DWORD* out_tid);
@@ -954,6 +964,35 @@ BOOL   DuplicateHandle(HANDLE src_process, HANDLE src, HANDLE dst_process,
  * without parsing /proc, so it reports the total as user time and zero kernel. */
 BOOL   GetThreadTimes(HANDLE h, FILETIME* creation, FILETIME* exit,
                       FILETIME* kernel, FILETIME* user);
+
+/* The calling thread's CPU time in nanoseconds stands in for its cycle count:
+ * every caller compares two readings of the same thread, so only the unit
+ * differs. Only the current-thread pseudo handle is supported. */
+static inline BOOL QueryThreadCycleTime(HANDLE h, ULONG64* cycles)
+{
+    (void)h;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) { *cycles = 0; return FALSE; }
+    *cycles = (ULONG64)ts.tv_sec * 1000000000ull + (ULONG64)ts.tv_nsec;
+    return TRUE;
+}
+
+/* The whole process's user and kernel CPU time (getrusage), in FILETIME units.
+ * Creation and exit are not tracked for the process and read as zero. */
+BOOL   GetProcessTimes(HANDLE process, FILETIME* creation, FILETIME* exit,
+                       FILETIME* kernel, FILETIME* user);
+
+/* Every online CPU, as both masks: POSIX has no process affinity to narrow it. */
+static inline BOOL GetProcessAffinityMask(HANDLE process, DWORD_PTR* process_mask, DWORD_PTR* system_mask)
+{
+    (void)process;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+    DWORD_PTR m = n >= (long)(sizeof(DWORD_PTR) * 8) ? ~(DWORD_PTR)0 : (((DWORD_PTR)1 << n) - 1);
+    if (process_mask) *process_mask = m;
+    if (system_mask) *system_mask = m;
+    return TRUE;
+}
 
 /* A snapshot of the shim's thread table, which is what TH32CS_SNAPTHREAD gets
  * you here: threads the shim created plus every thread since adopted. Threads

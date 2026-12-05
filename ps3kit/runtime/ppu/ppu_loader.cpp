@@ -783,9 +783,13 @@ extern "C" int  spu_coh_store_fast(uint32_t ea, const void* src, size_t n, void*
 extern "C" void spu_coh_notify_write_clear(uint32_t ea);
 extern "C" unsigned long long g_spu_coh_fast, g_spu_coh_fast_late, g_spu_coh_locked;
 /* SPU_LL_STATS (spu_coherency.c): name the line a lock take is for. */
+#if defined(_MSC_VER)
 extern "C" int g_spu_ll_stats;
 extern "C" __declspec(thread) uint32_t g_spu_ll_hint;
 #define PPU_LL_HINT(line, code) do { if (__builtin_expect(g_spu_ll_stats > 0, 0)) g_spu_ll_hint = ((uint32_t)(line) & ~127u) | (uint32_t)(code); } while (0)
+#else
+#define PPU_LL_HINT(line, code) ((void)0)
+#endif
 
 /* ---------------------------------------------------------------------------
  * lwarx/stwcx. cross-thread reservation invalidation.

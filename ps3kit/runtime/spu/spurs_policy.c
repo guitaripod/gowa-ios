@@ -25,6 +25,7 @@
 #include "spu_context.h"
 #include "spu_coherency.h"
 #include "../platform/win32_compat.h"
+#include "../platform/msvc_compat.h"
 #include "spu_workload.h"
 #include "spu_coherency.h"
 #include <stdio.h>

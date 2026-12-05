@@ -69,6 +69,23 @@ void rsx_live_draw_save_pipeline_library(void) {}
 int  rsx_live_draw_warm_progress(unsigned* d, unsigned* t) { if (d) *d = 0; if (t) *t = 0; return 2; }
 void rsx_live_draw_present_progress(unsigned d, unsigned t) { (void)d; (void)t; }
 volatile int g_occl_apply;   /* OCCL (Windows only) */
+/* The engine's per-window A/B switches and FIFO counters, at the values the
+ * Windows engine starts with; nothing here toggles them. */
+volatile int g_ld_blit_cpu_on = 1;
+volatile int g_ld_prio_on = 1;
+volatile int g_q4_snd_on = 1;
+volatile int g_edge6_on = 1;
+volatile int g_ld_nocull_on;
+volatile int g_ld_zocc_on;
+volatile int g_ld_spu_skip_on;
+volatile int g_ld_ppu_delay_on;
+volatile int g_w2_pkstats;
+volatile int g_w2_fifo, g_w2_fifo_verify, g_w2_fifo_act;
+int  ld_blit_ab(void) { return 0; }
+void rsx_live_draw_vtx_join(void) {}
+int  rsx_live_draw_w2_packet(u32 cls, u32 type, u32 method, u32 count, u32 dea0)
+{ (void)cls; (void)type; (void)method; (void)count; (void)dea0; return 0; }
+int  rsx_live_draw_w2_nop(u32 count, u32 last_arg) { (void)count; (void)last_arg; return 0; }
 int  rsx_live_draw_occl_get(u32 off, u32 rea, u32* val) { (void)off; (void)rea; (void)val; return -1; }
 void rsx_live_draw_occl_read(u32 ea) { (void)ea; }
 void rsx_live_draw_occl_pass_end(void) {}
