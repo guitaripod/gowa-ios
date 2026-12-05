@@ -49,6 +49,29 @@ static const char* env_or(const char* name, const char* dflt)
     return (v && *v) ? v : dflt;
 }
 
+#if defined(PS3RECOMP_FFMPEG_STATIC)
+/** The decoders linked into the program (iOS, which loads no libraries of its own): the same table, filled with the
+ *  functions themselves. */
+static int ff_load(void)
+{
+    const char* off = getenv("PS3RECOMP_FFMPEG");
+    if (off && strcmp(off, "0") == 0) {
+        printf("[ffmpeg] disabled by PS3RECOMP_FFMPEG=0\n");
+        return -1;
+    }
+#define FF_LINK(fn) (s_ff.fn = fn)
+    FF_LINK(avcodec_version); FF_LINK(avcodec_find_decoder); FF_LINK(avcodec_alloc_context3);
+    FF_LINK(avcodec_open2); FF_LINK(avcodec_free_context); FF_LINK(avcodec_send_packet);
+    FF_LINK(avcodec_receive_frame); FF_LINK(avcodec_flush_buffers); FF_LINK(av_packet_alloc);
+    FF_LINK(av_packet_free); FF_LINK(avutil_version); FF_LINK(av_frame_alloc); FF_LINK(av_frame_free);
+    FF_LINK(av_frame_unref); FF_LINK(av_log_set_level);
+#undef FF_LINK
+    s_ff.av_log_set_level(AV_LOG_ERROR);
+    const unsigned v = s_ff.avcodec_version();
+    printf("[ffmpeg] libavcodec %u.%u.%u linked in\n", v >> 16, (v >> 8) & 0xFF, v & 0xFF);
+    return 1;
+}
+#else
 static int ff_load(void)
 {
     const char* off = getenv("PS3RECOMP_FFMPEG");
@@ -110,6 +133,7 @@ static int ff_load(void)
     /* The libraries stay loaded for the life of the process. */
     return 1;
 }
+#endif
 
 /* Load once, even when two codec modules open from different threads. */
 #ifdef _WIN32

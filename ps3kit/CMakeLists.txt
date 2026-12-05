@@ -270,6 +270,14 @@ if(PS3RECOMP_FFMPEG_RUNTIME)
     endif()
     target_include_directories(ps3recomp_runtime PRIVATE "${PS3RECOMP_FFMPEG_INCLUDE_DIR}")
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_FFMPEG_RUNTIME)
+    # PS3RECOMP_FFMPEG_STATIC_DIR: an FFmpeg prefix whose static libavcodec and
+    # libavutil are linked in instead of loaded (iOS loads no libraries).
+    set(PS3RECOMP_FFMPEG_STATIC_DIR "" CACHE PATH "FFmpeg prefix with static libavcodec.a and libavutil.a")
+    if(PS3RECOMP_FFMPEG_STATIC_DIR)
+        target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_FFMPEG_STATIC)
+        target_link_libraries(ps3recomp_runtime PUBLIC
+            "${PS3RECOMP_FFMPEG_STATIC_DIR}/lib/libavcodec.a" "${PS3RECOMP_FFMPEG_STATIC_DIR}/lib/libavutil.a")
+    endif()
     target_link_libraries(ps3recomp_runtime PUBLIC ${CMAKE_DL_LIBS})
     message(STATUS "  FFmpeg:       run-time loaded (headers in ${PS3RECOMP_FFMPEG_INCLUDE_DIR})")
 endif()
