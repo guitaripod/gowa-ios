@@ -1193,6 +1193,115 @@ ULONG RemoveVectoredExceptionHandler(PVOID handle);
 LPTOP_LEVEL_EXCEPTION_FILTER SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter);
 
 /* ---------------------------------------------------------------------------
+ * Files, directory search, modules and text encodings
+ *
+ * File handles are waitable-object handles of their own kind, so CloseHandle
+ * closes them like any other. Paths are taken as given: a backslash stays an
+ * ordinary filename character (see CreateDirectoryA). wchar_t is UTF-32 here,
+ * so the W functions and the code page conversions translate UTF-8 to and
+ * from UTF-32, not UTF-16. GetModuleHandle and GetModuleFileName are in
+ * win32_backtrace.h.
+ * -----------------------------------------------------------------------*/
+#define ERROR_FILE_NOT_FOUND     2u
+#define ERROR_NO_MORE_FILES      18u
+#define ERROR_HANDLE_EOF         38u
+#define ERROR_FILE_EXISTS        80u
+#define ERROR_INSUFFICIENT_BUFFER 122u
+#define ERROR_MOD_NOT_FOUND      126u
+#define ERROR_PROC_NOT_FOUND     127u
+
+#define GENERIC_READ             0x80000000u
+#define GENERIC_WRITE            0x40000000u
+#define FILE_SHARE_READ          0x00000001u
+#define FILE_SHARE_WRITE         0x00000002u
+#define FILE_SHARE_DELETE        0x00000004u
+#define CREATE_NEW               1u
+#define CREATE_ALWAYS            2u
+#define OPEN_EXISTING            3u
+#define OPEN_ALWAYS              4u
+#define TRUNCATE_EXISTING        5u
+#define FILE_ATTRIBUTE_READONLY  0x00000001u
+#define FILE_ATTRIBUTE_HIDDEN    0x00000002u
+#define FILE_FLAG_WRITE_THROUGH  0x80000000u
+#define FILE_FLAG_SEQUENTIAL_SCAN 0x08000000u
+#define FILE_BEGIN               0u
+#define FILE_CURRENT             1u
+#define FILE_END                 2u
+#define MOVEFILE_REPLACE_EXISTING 0x00000001u
+#define MOVEFILE_COPY_ALLOWED    0x00000002u
+#define MOVEFILE_WRITE_THROUGH   0x00000008u
+
+typedef struct {
+    DWORD    dwFileAttributes;
+    FILETIME ftCreationTime;
+    FILETIME ftLastAccessTime;
+    FILETIME ftLastWriteTime;
+    DWORD    nFileSizeHigh;
+    DWORD    nFileSizeLow;
+} WIN32_FILE_ATTRIBUTE_DATA;
+
+typedef struct {
+    DWORD    dwFileAttributes;
+    FILETIME ftCreationTime;
+    FILETIME ftLastAccessTime;
+    FILETIME ftLastWriteTime;
+    DWORD    nFileSizeHigh;
+    DWORD    nFileSizeLow;
+    DWORD    dwReserved0;
+    DWORD    dwReserved1;
+    CHAR     cFileName[MAX_PATH];
+    CHAR     cAlternateFileName[14];
+} WIN32_FIND_DATAA;
+typedef WIN32_FIND_DATAA* LPWIN32_FIND_DATAA;
+
+typedef enum { GetFileExInfoStandard, GetFileExMaxInfoLevel } GET_FILEEX_INFO_LEVELS;
+
+HANDLE CreateFileA(LPCSTR path, DWORD access, DWORD share, void* sa, DWORD disposition, DWORD flags, HANDLE template_file);
+HANDLE CreateFileW(LPCWSTR path, DWORD access, DWORD share, void* sa, DWORD disposition, DWORD flags, HANDLE template_file);
+BOOL   ReadFile(HANDLE h, LPVOID buf, DWORD size, DWORD* got, void* overlapped);
+BOOL   WriteFile(HANDLE h, LPCVOID buf, DWORD size, DWORD* put, void* overlapped);
+BOOL   SetFilePointerEx(HANDLE h, LARGE_INTEGER distance, LARGE_INTEGER* position, DWORD method);
+BOOL   SetEndOfFile(HANDLE h);
+BOOL   GetFileSizeEx(HANDLE h, LARGE_INTEGER* size);
+BOOL   FlushFileBuffers(HANDLE h);
+BOOL   MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags);
+BOOL   MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD flags);
+BOOL   DeleteFileA(LPCSTR path);
+BOOL   DeleteFileW(LPCWSTR path);
+DWORD  GetFileAttributesW(LPCWSTR path);
+BOOL   GetFileAttributesExA(LPCSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID info);
+HANDLE FindFirstFileA(LPCSTR pattern, WIN32_FIND_DATAA* data);
+BOOL   FindNextFileA(HANDLE h, WIN32_FIND_DATAA* data);
+BOOL   FindClose(HANDLE h);
+DWORD  GetFullPathNameA(LPCSTR path, DWORD size, LPSTR buf, LPSTR* file_part);
+
+typedef void* HMODULE;
+typedef HMODULE HINSTANCE;
+typedef intptr_t (*FARPROC)(void);
+#define LOAD_WITH_ALTERED_SEARCH_PATH        0x00000008u
+#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR     0x00000100u
+#define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS     0x00001000u
+
+HMODULE LoadLibraryA(LPCSTR path);
+HMODULE LoadLibraryW(LPCWSTR path);
+HMODULE LoadLibraryExA(LPCSTR path, HANDLE file, DWORD flags);
+HMODULE LoadLibraryExW(LPCWSTR path, HANDLE file, DWORD flags);
+FARPROC GetProcAddress(HMODULE module, LPCSTR name);
+BOOL    FreeLibrary(HMODULE module);
+static inline BOOL SetDllDirectoryW(LPCWSTR dir) { (void)dir; return TRUE; }
+static inline BOOL SetDllDirectoryA(LPCSTR dir)  { (void)dir; return TRUE; }
+
+#define CP_ACP   0u
+#define CP_UTF8  65001u
+#define MB_ERR_INVALID_CHARS 0x00000008u
+int MultiByteToWideChar(UINT code_page, DWORD flags, LPCSTR src, int src_len, LPWSTR dst, int dst_len);
+int WideCharToMultiByte(UINT code_page, DWORD flags, LPCWSTR src, int src_len, LPSTR dst, int dst_len,
+                        LPCSTR default_char, BOOL* used_default);
+
+DWORD GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size);
+BOOL  SetEnvironmentVariableA(LPCSTR name, LPCSTR value);
+
+/* ---------------------------------------------------------------------------
  * Odds and ends
  * -----------------------------------------------------------------------*/
 static inline void OutputDebugStringA(LPCSTR s) { if (s) fputs(s, stderr); }

@@ -43,6 +43,11 @@
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/stat.h>   /* GetFileAttributesA */
+#include <dirent.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <fnmatch.h>
+#include <limits.h>
 #if defined(__APPLE__)
 /* <sys/ucontext.h>, not <ucontext.h>: the latter is the deprecated
  * makecontext/swapcontext family and refuses to compile without _XOPEN_SOURCE,
@@ -74,7 +79,7 @@ void  SetLastError(DWORD e)  { t_last_error = e; }
 /* ---------------------------------------------------------------------------
  * Waitable objects
  * -----------------------------------------------------------------------*/
-enum { OBJ_EVENT = 1, OBJ_SEMAPHORE, OBJ_THREAD, OBJ_TIMER, OBJ_SNAPSHOT };
+enum { OBJ_EVENT = 1, OBJ_SEMAPHORE, OBJ_THREAD, OBJ_TIMER, OBJ_SNAPSHOT, OBJ_FILE, OBJ_FIND };
 #define OBJ_MAGIC 0x57333234u   /* 'W324' */
 
 typedef struct ps3_obj {
@@ -119,6 +124,11 @@ typedef struct ps3_obj {
     /* toolhelp snapshot */
     DWORD*         snap_tids;
     int            snap_count, snap_pos;
+
+    /* file (CreateFile) and directory search (FindFirstFile) */
+    int            fd;
+    void*          find_dir;
+    char*          find_pattern;
 } ps3_obj;
 
 static pthread_mutex_t s_lock  = PTHREAD_MUTEX_INITIALIZER;
@@ -158,6 +168,9 @@ static void obj_release_locked(ps3_obj* o)
         if (o->park_ready) { sem_destroy(&o->park_ack); sem_destroy(&o->park_go); }
 #endif
     }
+    if (o->kind == OBJ_FILE && o->fd >= 0) close(o->fd);
+    if (o->kind == OBJ_FIND && o->find_dir) closedir((DIR*)o->find_dir);
+    free(o->find_pattern);
     free(o->snap_tids);
     o->magic = 0;
     pthread_cond_destroy(&o->cv);
@@ -2019,6 +2032,442 @@ LPTOP_LEVEL_EXCEPTION_FILTER SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_F
     pthread_mutex_unlock(&s_veh_lock);
     return (LPTOP_LEVEL_EXCEPTION_FILTER)
         __atomic_exchange_n(&s_top_filter, filter, __ATOMIC_ACQ_REL);
+}
+
+/* ---------------------------------------------------------------------------
+ * Files, directory search, modules and text encodings
+ * -----------------------------------------------------------------------*/
+static DWORD err_of_errno(int e)
+{
+    switch (e) {
+    case ENOENT:  return ERROR_FILE_NOT_FOUND;
+    case ENOTDIR: return ERROR_PATH_NOT_FOUND;
+    case EEXIST:  return ERROR_FILE_EXISTS;
+    case EACCES:
+    case EPERM:
+    case EROFS:   return ERROR_ACCESS_DENIED;
+    case ENOMEM:  return ERROR_NOT_ENOUGH_MEMORY;
+    case EBADF:   return ERROR_INVALID_HANDLE;
+    case EINVAL:  return ERROR_INVALID_PARAMETER;
+    default:      return ERROR_GEN_FAILURE;
+    }
+}
+
+static ps3_obj* file_of(HANDLE h, int kind)
+{
+    ps3_obj* o = obj_of(h);
+    if (!o || o->kind != kind) { SetLastError(ERROR_INVALID_HANDLE); return NULL; }
+    return o;
+}
+
+/** UTF-32 to a malloc'ed UTF-8 string; NULL when out of memory. */
+static char* utf8_dup(LPCWSTR w)
+{
+    if (!w) return NULL;
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    char* s = n > 0 ? (char*)malloc((size_t)n) : NULL;
+    if (s) WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL);
+    return s;
+}
+
+static unsigned long long ft_of_timespec(struct timespec t)
+{
+    return ((unsigned long long)t.tv_sec + 11644473600ull) * 10000000ull + (unsigned long long)t.tv_nsec / 100ull;
+}
+
+static void ft_put(FILETIME* ft, unsigned long long v)
+{
+    ft->dwLowDateTime = (DWORD)v;
+    ft->dwHighDateTime = (DWORD)(v >> 32);
+}
+
+/** The attribute block Win32 reports for a stat result, shared by GetFileAttributesExA and the find functions. */
+static void attr_fill(const struct stat* st, const char* name, DWORD* attrs, FILETIME* c, FILETIME* a, FILETIME* w,
+                      DWORD* size_hi, DWORD* size_lo)
+{
+    *attrs = S_ISDIR(st->st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    if (!(st->st_mode & S_IWUSR)) *attrs |= FILE_ATTRIBUTE_READONLY;
+    if (name && name[0] == '.') *attrs |= FILE_ATTRIBUTE_HIDDEN;
+#if defined(__APPLE__)
+    ft_put(c, ft_of_timespec(st->st_birthtimespec));
+    ft_put(a, ft_of_timespec(st->st_atimespec));
+    ft_put(w, ft_of_timespec(st->st_mtimespec));
+#else
+    ft_put(c, ft_of_timespec(st->st_ctim));
+    ft_put(a, ft_of_timespec(st->st_atim));
+    ft_put(w, ft_of_timespec(st->st_mtim));
+#endif
+    const unsigned long long sz = S_ISDIR(st->st_mode) ? 0ull : (unsigned long long)st->st_size;
+    *size_hi = (DWORD)(sz >> 32);
+    *size_lo = (DWORD)sz;
+}
+
+HANDLE CreateFileA(LPCSTR path, DWORD access, DWORD share, void* sa, DWORD disposition, DWORD flags, HANDLE template_file)
+{
+    (void)share; (void)sa; (void)template_file;
+    if (!path) { SetLastError(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    const int rd = (access & GENERIC_READ) != 0, wr = (access & GENERIC_WRITE) != 0;
+    int of = rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY;
+    switch (disposition) {
+    case CREATE_NEW:        of |= O_CREAT | O_EXCL; break;
+    case CREATE_ALWAYS:     of |= O_CREAT | O_TRUNC; break;
+    case OPEN_ALWAYS:       of |= O_CREAT; break;
+    case TRUNCATE_EXISTING: of |= O_TRUNC; break;
+    case OPEN_EXISTING:     break;
+    default: SetLastError(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
+    }
+    if (flags & FILE_FLAG_WRITE_THROUGH) of |= O_SYNC;
+    of |= O_CLOEXEC;
+    struct stat st;
+    const int existed = stat(path, &st) == 0;
+    if (existed && S_ISDIR(st.st_mode)) { SetLastError(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
+    const int fd = open(path, of, 0666);
+    if (fd < 0) { SetLastError(err_of_errno(errno)); return INVALID_HANDLE_VALUE; }
+    ps3_obj* o = obj_new(OBJ_FILE);
+    if (!o) { close(fd); return INVALID_HANDLE_VALUE; }
+    o->fd = fd;
+    SetLastError(existed && (disposition == CREATE_ALWAYS || disposition == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : ERROR_SUCCESS);
+    return (HANDLE)o;
+}
+
+HANDLE CreateFileW(LPCWSTR path, DWORD access, DWORD share, void* sa, DWORD disposition, DWORD flags, HANDLE template_file)
+{
+    char* p = utf8_dup(path);
+    if (!p) { SetLastError(path ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    HANDLE h = CreateFileA(p, access, share, sa, disposition, flags, template_file);
+    free(p);
+    return h;
+}
+
+BOOL ReadFile(HANDLE h, LPVOID buf, DWORD size, DWORD* got, void* overlapped)
+{
+    (void)overlapped;
+    if (got) *got = 0;
+    ps3_obj* o = file_of(h, OBJ_FILE);
+    if (!o) return FALSE;
+    size_t done = 0;
+    while (done < size) {
+        const ssize_t n = read(o->fd, (char*)buf + done, size - done);
+        if (n < 0) { if (errno == EINTR) continue; SetLastError(err_of_errno(errno)); if (got) *got = (DWORD)done; return FALSE; }
+        if (n == 0) break;
+        done += (size_t)n;
+    }
+    if (got) *got = (DWORD)done;
+    return TRUE;
+}
+
+BOOL WriteFile(HANDLE h, LPCVOID buf, DWORD size, DWORD* put, void* overlapped)
+{
+    (void)overlapped;
+    if (put) *put = 0;
+    ps3_obj* o = file_of(h, OBJ_FILE);
+    if (!o) return FALSE;
+    size_t done = 0;
+    while (done < size) {
+        const ssize_t n = write(o->fd, (const char*)buf + done, size - done);
+        if (n < 0) { if (errno == EINTR) continue; SetLastError(err_of_errno(errno)); if (put) *put = (DWORD)done; return FALSE; }
+        done += (size_t)n;
+    }
+    if (put) *put = (DWORD)done;
+    return TRUE;
+}
+
+BOOL SetFilePointerEx(HANDLE h, LARGE_INTEGER distance, LARGE_INTEGER* position, DWORD method)
+{
+    ps3_obj* o = file_of(h, OBJ_FILE);
+    if (!o) return FALSE;
+    const int whence = method == FILE_BEGIN ? SEEK_SET : method == FILE_CURRENT ? SEEK_CUR : method == FILE_END ? SEEK_END : -1;
+    if (whence < 0) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    const off_t at = lseek(o->fd, (off_t)distance.QuadPart, whence);
+    if (at < 0) { SetLastError(err_of_errno(errno)); return FALSE; }
+    if (position) position->QuadPart = (LONGLONG)at;
+    return TRUE;
+}
+
+BOOL SetEndOfFile(HANDLE h)
+{
+    ps3_obj* o = file_of(h, OBJ_FILE);
+    if (!o) return FALSE;
+    const off_t at = lseek(o->fd, 0, SEEK_CUR);
+    if (at < 0 || ftruncate(o->fd, at) != 0) { SetLastError(err_of_errno(errno)); return FALSE; }
+    return TRUE;
+}
+
+BOOL GetFileSizeEx(HANDLE h, LARGE_INTEGER* size)
+{
+    ps3_obj* o = file_of(h, OBJ_FILE);
+    if (!o) return FALSE;
+    struct stat st;
+    if (fstat(o->fd, &st) != 0) { SetLastError(err_of_errno(errno)); return FALSE; }
+    if (size) size->QuadPart = (LONGLONG)st.st_size;
+    return TRUE;
+}
+
+BOOL FlushFileBuffers(HANDLE h)
+{
+    ps3_obj* o = file_of(h, OBJ_FILE);
+    if (!o) return FALSE;
+    if (fsync(o->fd) != 0) { SetLastError(err_of_errno(errno)); return FALSE; }
+    return TRUE;
+}
+
+BOOL MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags)
+{
+    if (!from || !to) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    struct stat st;
+    if (!(flags & MOVEFILE_REPLACE_EXISTING) && stat(to, &st) == 0) { SetLastError(ERROR_ALREADY_EXISTS); return FALSE; }
+    if (rename(from, to) != 0) { SetLastError(err_of_errno(errno)); return FALSE; }
+    if (flags & MOVEFILE_WRITE_THROUGH) {
+        const int fd = open(to, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) { fsync(fd); close(fd); }
+    }
+    return TRUE;
+}
+
+BOOL MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD flags)
+{
+    char* a = utf8_dup(from);
+    char* b = utf8_dup(to);
+    const BOOL ok = a && b ? MoveFileExA(a, b, flags) : (SetLastError(ERROR_INVALID_PARAMETER), FALSE);
+    free(a); free(b);
+    return ok;
+}
+
+BOOL DeleteFileA(LPCSTR path)
+{
+    if (!path) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (unlink(path) != 0) { SetLastError(err_of_errno(errno)); return FALSE; }
+    return TRUE;
+}
+
+BOOL DeleteFileW(LPCWSTR path)
+{
+    char* p = utf8_dup(path);
+    const BOOL ok = p ? DeleteFileA(p) : (SetLastError(ERROR_INVALID_PARAMETER), FALSE);
+    free(p);
+    return ok;
+}
+
+DWORD GetFileAttributesW(LPCWSTR path)
+{
+    char* p = utf8_dup(path);
+    const DWORD a = p ? GetFileAttributesA(p) : INVALID_FILE_ATTRIBUTES;
+    free(p);
+    return a;
+}
+
+BOOL GetFileAttributesExA(LPCSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID info)
+{
+    if (!path || !info || level != GetFileExInfoStandard) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    struct stat st;
+    if (stat(path, &st) != 0) { SetLastError(err_of_errno(errno)); return FALSE; }
+    WIN32_FILE_ATTRIBUTE_DATA* d = (WIN32_FILE_ATTRIBUTE_DATA*)info;
+    const char* slash = strrchr(path, '/');
+    attr_fill(&st, slash ? slash + 1 : path, &d->dwFileAttributes, &d->ftCreationTime, &d->ftLastAccessTime,
+              &d->ftLastWriteTime, &d->nFileSizeHigh, &d->nFileSizeLow);
+    return TRUE;
+}
+
+/** The next directory entry matching the search's pattern into data; FALSE with ERROR_NO_MORE_FILES at the end. */
+static BOOL find_next(ps3_obj* o, WIN32_FIND_DATAA* data)
+{
+    DIR* d = (DIR*)o->find_dir;
+    const char* pattern = o->find_pattern;
+    const char* name_pat = pattern + strlen(pattern) + 1;
+    for (struct dirent* e; (e = readdir(d)) != NULL;) {
+        if (fnmatch(name_pat, e->d_name, FNM_CASEFOLD) != 0) continue;
+        if (strlen(e->d_name) >= sizeof data->cFileName) continue;
+        char full[PATH_MAX];
+        snprintf(full, sizeof full, "%s/%s", pattern, e->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        memset(data, 0, sizeof *data);
+        attr_fill(&st, e->d_name, &data->dwFileAttributes, &data->ftCreationTime, &data->ftLastAccessTime,
+                  &data->ftLastWriteTime, &data->nFileSizeHigh, &data->nFileSizeLow);
+        memcpy(data->cFileName, e->d_name, strlen(e->d_name) + 1);
+        return TRUE;
+    }
+    SetLastError(ERROR_NO_MORE_FILES);
+    return FALSE;
+}
+
+HANDLE FindFirstFileA(LPCSTR pattern, WIN32_FIND_DATAA* data)
+{
+    if (!pattern || !data) { SetLastError(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    const char* slash = strrchr(pattern, '/');
+    const size_t dir_len = slash ? (size_t)(slash - pattern) : 1u;
+    const char* name_pat = slash ? slash + 1 : pattern;
+    char* both = (char*)malloc(dir_len + 1 + strlen(name_pat) + 1);
+    if (!both) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    if (slash) memcpy(both, pattern, dir_len); else both[0] = '.';
+    both[dir_len] = 0;
+    if (slash && dir_len == 0) { both[0] = '/'; both[1] = 0; }
+    memcpy(both + strlen(both) + 1, name_pat, strlen(name_pat) + 1);
+    DIR* d = opendir(both);
+    if (!d) { SetLastError(err_of_errno(errno)); free(both); return INVALID_HANDLE_VALUE; }
+    ps3_obj* o = obj_new(OBJ_FIND);
+    if (!o) { closedir(d); free(both); return INVALID_HANDLE_VALUE; }
+    o->fd = -1;
+    o->find_dir = d;
+    o->find_pattern = both;
+    if (!find_next(o, data)) {
+        pthread_mutex_lock(&s_lock);
+        obj_release_locked(o);
+        pthread_mutex_unlock(&s_lock);
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    return (HANDLE)o;
+}
+
+BOOL FindNextFileA(HANDLE h, WIN32_FIND_DATAA* data)
+{
+    ps3_obj* o = file_of(h, OBJ_FIND);
+    return o && data ? find_next(o, data) : FALSE;
+}
+
+BOOL FindClose(HANDLE h)
+{
+    return file_of(h, OBJ_FIND) ? CloseHandle(h) : FALSE;
+}
+
+DWORD GetFullPathNameA(LPCSTR path, DWORD size, LPSTR buf, LPSTR* file_part)
+{
+    if (!path || !*path) { SetLastError(ERROR_INVALID_PARAMETER); return 0; }
+    char full[PATH_MAX];
+    if (path[0] == '/') snprintf(full, sizeof full, "%s", path);
+    else {
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof cwd)) { SetLastError(err_of_errno(errno)); return 0; }
+        snprintf(full, sizeof full, "%s/%s", cwd, path);
+    }
+    const size_t n = strlen(full);
+    if (!buf || size < n + 1) return (DWORD)(n + 1);
+    memcpy(buf, full, n + 1);
+    if (file_part) { char* s = strrchr(buf, '/'); *file_part = s && s[1] ? s + 1 : NULL; }
+    return (DWORD)n;
+}
+
+HMODULE LoadLibraryA(LPCSTR path)
+{
+    if (!path) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
+    HMODULE m = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!m) SetLastError(ERROR_MOD_NOT_FOUND);
+    return m;
+}
+
+HMODULE LoadLibraryW(LPCWSTR path)
+{
+    char* p = utf8_dup(path);
+    HMODULE m = p ? LoadLibraryA(p) : (SetLastError(ERROR_INVALID_PARAMETER), (HMODULE)NULL);
+    free(p);
+    return m;
+}
+
+HMODULE LoadLibraryExA(LPCSTR path, HANDLE file, DWORD flags) { (void)file; (void)flags; return LoadLibraryA(path); }
+HMODULE LoadLibraryExW(LPCWSTR path, HANDLE file, DWORD flags) { (void)file; (void)flags; return LoadLibraryW(path); }
+
+FARPROC GetProcAddress(HMODULE module, LPCSTR name)
+{
+    void* p = name ? dlsym(module ? module : RTLD_DEFAULT, name) : NULL;
+    if (!p) SetLastError(ERROR_PROC_NOT_FOUND);
+    return (FARPROC)p;
+}
+
+BOOL FreeLibrary(HMODULE module)
+{
+    return module && dlclose(module) == 0;
+}
+
+/** One code point from UTF-8 at s (n bytes left); its length in *len, U+FFFD for a bad sequence. */
+static uint32_t utf8_next(const unsigned char* s, size_t n, size_t* len)
+{
+    const unsigned c = s[0];
+    size_t need = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : 4;
+    if (need == 4 || need >= n) { *len = 1; return c < 0x80 ? c : 0xFFFDu; }
+    uint32_t cp = need == 0 ? c : need == 1 ? (c & 0x1Fu) : need == 2 ? (c & 0x0Fu) : (c & 0x07u);
+    for (size_t i = 1; i <= need; i++) {
+        if ((s[i] & 0xC0) != 0x80) { *len = i; return 0xFFFDu; }
+        cp = (cp << 6) | (s[i] & 0x3Fu);
+    }
+    *len = need + 1;
+    return cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu) ? 0xFFFDu : cp;
+}
+
+int MultiByteToWideChar(UINT code_page, DWORD flags, LPCSTR src, int src_len, LPWSTR dst, int dst_len)
+{
+    (void)flags;
+    if (!src || src_len == 0 || dst_len < 0) { SetLastError(ERROR_INVALID_PARAMETER); return 0; }
+    const size_t n = src_len < 0 ? strlen(src) + 1 : (size_t)src_len;
+    const unsigned char* s = (const unsigned char*)src;
+    int out = 0;
+    for (size_t i = 0; i < n;) {
+        size_t len = 1;
+        const uint32_t cp = code_page == CP_UTF8 ? utf8_next(s + i, n - i, &len) : s[i];
+        if (dst_len) {
+            if (out >= dst_len) { SetLastError(ERROR_INSUFFICIENT_BUFFER); return 0; }
+            dst[out] = (wchar_t)cp;
+        }
+        out++;
+        i += len;
+    }
+    return out;
+}
+
+int WideCharToMultiByte(UINT code_page, DWORD flags, LPCWSTR src, int src_len, LPSTR dst, int dst_len,
+                        LPCSTR default_char, BOOL* used_default)
+{
+    (void)flags;
+    if (used_default) *used_default = FALSE;
+    if (!src || src_len == 0 || dst_len < 0) { SetLastError(ERROR_INVALID_PARAMETER); return 0; }
+    const size_t n = src_len < 0 ? wcslen(src) + 1 : (size_t)src_len;
+    int out = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t cp = (uint32_t)src[i];
+        unsigned char b[4];
+        int k;
+        if (code_page != CP_UTF8) {
+            if (cp > 0x7Fu) { cp = default_char ? (unsigned char)default_char[0] : '?'; if (used_default) *used_default = TRUE; }
+            b[0] = (unsigned char)cp; k = 1;
+        } else {
+            if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = 0xFFFDu;
+            if (cp < 0x80u) { b[0] = (unsigned char)cp; k = 1; }
+            else if (cp < 0x800u) { b[0] = (unsigned char)(0xC0u | (cp >> 6)); b[1] = (unsigned char)(0x80u | (cp & 0x3Fu)); k = 2; }
+            else if (cp < 0x10000u) {
+                b[0] = (unsigned char)(0xE0u | (cp >> 12)); b[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+                b[2] = (unsigned char)(0x80u | (cp & 0x3Fu)); k = 3;
+            } else {
+                b[0] = (unsigned char)(0xF0u | (cp >> 18)); b[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+                b[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu)); b[3] = (unsigned char)(0x80u | (cp & 0x3Fu)); k = 4;
+            }
+        }
+        if (dst_len) {
+            if (out + k > dst_len) { SetLastError(ERROR_INSUFFICIENT_BUFFER); return 0; }
+            memcpy(dst + out, b, (size_t)k);
+        }
+        out += k;
+    }
+    return out;
+}
+
+DWORD GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size)
+{
+    char* n = utf8_dup(name);
+    const char* v = n ? getenv(n) : NULL;
+    free(n);
+    if (!v) { SetLastError(ERROR_FILE_NOT_FOUND); return 0; }
+    const int need = MultiByteToWideChar(CP_UTF8, 0, v, -1, NULL, 0);
+    if (!buf || need <= 0 || (DWORD)need > size) return (DWORD)need;
+    MultiByteToWideChar(CP_UTF8, 0, v, -1, buf, (int)size);
+    return (DWORD)(need - 1);
+}
+
+BOOL SetEnvironmentVariableA(LPCSTR name, LPCSTR value)
+{
+    if (!name) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    const int r = value ? setenv(name, value, 1) : unsetenv(name);
+    if (r != 0) { SetLastError(err_of_errno(errno)); return FALSE; }
+    return TRUE;
 }
 
 #else  /* _WIN32 */
